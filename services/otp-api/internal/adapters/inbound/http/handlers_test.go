@@ -129,6 +129,14 @@ func TestSend_RateLimited_Returns429(t *testing.T) {
 	}
 }
 
+func TestSend_DuplicateInProgress_Returns409(t *testing.T) {
+	h := newServer(&fakeSvc{sendErr: domain.ErrSendInProgress}, validRepo())
+	rr := do(t, h, "POST", "/v1/otp/send", testKey, `{"recipient":"a@b.co"}`)
+	if rr.Code != http.StatusConflict {
+		t.Fatalf("want 409, got %d (%s)", rr.Code, rr.Body.String())
+	}
+}
+
 func TestVerify_WrongCode_Returns401(t *testing.T) {
 	svc := &fakeSvc{verifyErr: domain.ErrCodeMismatch}
 	h := newServer(svc, validRepo())

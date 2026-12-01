@@ -64,11 +64,22 @@ type CodeStore interface {
 	Consume(ctx context.Context, key, requestID string) error
 }
 
-// Counter backs rate limiting, cooldown markers, and idempotency keys (Redis).
+// Counter backs rate limiting and cooldown markers (Redis).
 type Counter interface {
 	Incr(ctx context.Context, key string, ttl time.Duration) (int64, error)
 	Exists(ctx context.Context, key string) (bool, error)
 	Set(ctx context.Context, key string, ttl time.Duration) error
+}
+
+// SendIdempotency coordinates sends for a tenant and idempotency key.
+type SendIdempotency interface {
+	// Claim atomically reserves a key for requestID or returns its published ID.
+	// An occupied key without a published ID returns domain.ErrSendInProgress.
+	Claim(ctx context.Context, key, requestID string, ttl time.Duration) (publishedID string, err error)
+	// Complete records a replayable ID and resets its TTL, provided the caller still owns the claim.
+	Complete(ctx context.Context, key, requestID string, ttl time.Duration) error
+	// Release removes an unpublished claim if it still belongs to requestID.
+	Release(ctx context.Context, key, requestID string) error
 }
 
 // Repo is the durable audit store (MySQL). Reads are tenant-scoped for the dashboard.

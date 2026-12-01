@@ -7,6 +7,7 @@ import "errors"
 var (
 	ErrRateLimited     = errors.New("otp: rate limited")
 	ErrCooldown        = errors.New("otp: resend cooldown active")
+	ErrSendInProgress  = errors.New("otp: another send is in progress for this idempotency key")
 	ErrTooManyAttempts = errors.New("otp: too many verify attempts")
 	ErrNotFound        = errors.New("otp: no active code")
 	ErrCodeMismatch    = errors.New("otp: code mismatch")

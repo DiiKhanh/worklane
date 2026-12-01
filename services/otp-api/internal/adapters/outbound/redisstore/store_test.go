@@ -4,6 +4,8 @@ package redisstore_test
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -16,10 +18,10 @@ import (
 	"github.com/duykhanh/worklane/services/otp-api/internal/domain"
 )
 
-// Compile-time proof the adapter satisfies both ports it must implement.
 var (
-	_ app.CodeStore = (*redisstore.Store)(nil)
-	_ app.Counter   = (*redisstore.Store)(nil)
+	_ app.CodeStore       = (*redisstore.Store)(nil)
+	_ app.Counter         = (*redisstore.Store)(nil)
+	_ app.SendIdempotency = (*redisstore.Store)(nil)
 )
 
 // newStore returns a live Store plus the raw client so tests can assert low-level
@@ -209,5 +211,98 @@ func TestStore_ExistsAndSet(t *testing.T) {
 	ok, _ = s.Exists(ctx, "otp:cd:t1:a@b.co")
 	if !ok {
 		t.Fatal("cooldown marker should exist after Set")
+	}
+}
+
+func TestStore_SendIdempotencyConcurrentClaimAndReplay(t *testing.T) {
+	s, client := newStore(t)
+	ctx := context.Background()
+	key := "otp:idem:t1:concurrent"
+
+	const contenders = 20
+	start := make(chan struct{})
+	results := make(chan string, contenders)
+	for i := range contenders {
+		go func() {
+			id := fmt.Sprintf("request-%d", i)
+			<-start
+			replay, err := s.Claim(ctx, key, id, time.Minute)
+			switch {
+			case err == nil && replay == "":
+				results <- id
+			case errors.Is(err, domain.ErrSendInProgress) && replay == "":
+				results <- ""
+			default:
+				t.Errorf("claim %q returned replay %q, error %v", id, replay, err)
+				results <- ""
+			}
+		}()
+	}
+	close(start)
+	var owner string
+	for range contenders {
+		if id := <-results; id != "" {
+			if owner != "" {
+				t.Errorf("both %q and %q claimed the key", owner, id)
+			}
+			owner = id
+		}
+	}
+	if owner == "" {
+		t.Fatal("no request claimed the key")
+	}
+	if ttl, err := client.PTTL(ctx, key).Result(); err != nil || ttl <= 0 || ttl > time.Minute {
+		t.Fatalf("pending claim TTL = %v, error = %v", ttl, err)
+	}
+	if err := s.Complete(ctx, key, owner, 2*time.Minute); err != nil {
+		t.Fatalf("complete: %v", err)
+	}
+	if err := s.Release(ctx, key, owner); err != nil {
+		t.Fatalf("release after completion: %v", err)
+	}
+	if replay, err := s.Claim(ctx, key, "retry", time.Minute); err != nil || replay != owner {
+		t.Fatalf("claim after completion returned replay %q, error %v, want %q", replay, err, owner)
+	}
+	if ttl, err := client.PTTL(ctx, key).Result(); err != nil || ttl <= time.Minute || ttl > 2*time.Minute {
+		t.Fatalf("completed claim TTL = %v, error = %v", ttl, err)
+	}
+}
+
+func TestStore_SendIdempotencyExpiredOwnerAndLegacyMarker(t *testing.T) {
+	s, client := newStore(t)
+	ctx := context.Background()
+	key := "otp:idem:t1:retry"
+	if err := s.Set(ctx, key, time.Minute); err != nil {
+		t.Fatalf("write legacy marker: %v", err)
+	}
+	if replay, err := s.Claim(ctx, key, "old", time.Minute); !errors.Is(err, domain.ErrSendInProgress) || replay != "" {
+		t.Fatalf("legacy marker returned replay %q, error %v", replay, err)
+	}
+	if ok, err := client.PExpireAt(ctx, key, time.Unix(1, 0)).Result(); err != nil || !ok {
+		t.Fatalf("expire legacy marker: %t, %v", ok, err)
+	}
+	if replay, err := s.Claim(ctx, key, "old", time.Minute); err != nil || replay != "" {
+		t.Fatalf("first claim returned replay %q, error %v", replay, err)
+	}
+	if ok, err := client.PExpireAt(ctx, key, time.Unix(1, 0)).Result(); err != nil || !ok {
+		t.Fatalf("expire first claim: %t, %v", ok, err)
+	}
+	if replay, err := s.Claim(ctx, key, "new", time.Minute); err != nil || replay != "" {
+		t.Fatalf("next claim returned replay %q, error %v", replay, err)
+	}
+	if err := s.Complete(ctx, key, "old", time.Minute); err == nil {
+		t.Fatal("expired claim must fail to complete")
+	}
+	if err := s.Release(ctx, key, "old"); err != nil {
+		t.Fatalf("release expired claim: %v", err)
+	}
+	if replay, err := s.Claim(ctx, key, "retry", time.Minute); !errors.Is(err, domain.ErrSendInProgress) || replay != "" {
+		t.Fatalf("later claim should still be pending, got replay %q, error %v", replay, err)
+	}
+	if err := s.Release(ctx, key, "new"); err != nil {
+		t.Fatalf("release current claim: %v", err)
+	}
+	if replay, err := s.Claim(ctx, key, "retry", time.Minute); err != nil || replay != "" {
+		t.Fatalf("claim after release returned replay %q, error %v", replay, err)
 	}
 }

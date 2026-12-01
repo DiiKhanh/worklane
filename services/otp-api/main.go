@@ -89,12 +89,11 @@ func main() {
 	// the hot path is amortized O(1). Human JWTs never touch this - they verify locally.
 	introspector := identity.NewCached(identity.NewClient(authSvcURL, internalToken), rc, introspectTTL)
 
-	// Adapters implement the ports; store is both CodeStore and Counter.
 	repo := mysqlrepo.New(db)
 	store := redisstore.New(rc)
 
 	svc := app.New(app.Deps{
-		Store: store, Counter: store, Repo: repo, Pub: prod, Clock: realClock{},
+		Store: store, Counter: store, Idempotency: store, Repo: repo, Pub: prod, Clock: realClock{},
 	}, app.Config{
 		CodeLength:        config.EnvInt("OTP_CODE_LENGTH", 6),
 		TTL:               config.EnvDuration("OTP_TTL", 5*time.Minute),

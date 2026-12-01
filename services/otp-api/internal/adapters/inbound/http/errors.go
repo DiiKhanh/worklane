@@ -29,6 +29,8 @@ func statusFor(err error) int {
 		return http.StatusTooManyRequests // 429
 	case errors.Is(err, domain.ErrCodeMismatch):
 		return http.StatusUnauthorized // 401
+	case errors.Is(err, domain.ErrSendInProgress):
+		return http.StatusConflict // 409
 	case errors.Is(err, domain.ErrNotFound), errors.Is(err, domain.ErrExpired):
 		return http.StatusGone // 410 - the code existed conceptually but is no longer usable
 	case errors.Is(err, domain.ErrInvalidRecipient), errors.Is(err, domain.ErrInvalidChannel):

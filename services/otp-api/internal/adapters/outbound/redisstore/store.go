@@ -1,6 +1,5 @@
-// Package redisstore is otp-api's Redis adapter. It implements two ports on one Redis
-// client: app.CodeStore (the active OTP hash record) and app.Counter (rate-limit,
-// cooldown, and idempotency markers).
+// Package redisstore is otp-api's Redis adapter for active codes, rate limits,
+// send idempotency, and template caching.
 package redisstore
 
 import (
@@ -16,7 +15,7 @@ import (
 	"github.com/duykhanh/worklane/services/otp-api/internal/domain"
 )
 
-// Store implements app.CodeStore and app.Counter.
+// Store implements app.CodeStore, app.Counter, and app.SendIdempotency.
 type Store struct{ c *goredis.Client }
 
 func New(c *goredis.Client) *Store { return &Store{c: c} }
@@ -136,8 +135,7 @@ func (s *Store) Exists(ctx context.Context, key string) (bool, error) {
 	return n > 0, nil
 }
 
-// Set writes a presence marker (value "1") with a TTL - used for cooldown and
-// idempotency keys where only existence matters.
+// Set writes a cooldown marker with a TTL.
 func (s *Store) Set(ctx context.Context, key string, ttl time.Duration) error {
 	if err := s.c.Set(ctx, key, "1", ttl).Err(); err != nil {
 		return fmt.Errorf("redis: set: %w", err)
