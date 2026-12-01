@@ -98,9 +98,19 @@ func (f *fakeRepo) Stats(context.Context, string, time.Time) (Stats, error) { re
 type fakePub struct {
 	events []string
 	last   any
+	err    error
+	before func(context.Context) error
 }
 
-func (f *fakePub) Publish(_ context.Context, topic string, event any) error {
+func (f *fakePub) Publish(ctx context.Context, topic string, event any) error {
+	if f.before != nil {
+		if err := f.before(ctx); err != nil {
+			return err
+		}
+	}
+	if f.err != nil {
+		return f.err
+	}
 	f.events = append(f.events, topic)
 	f.last = event
 	return nil
@@ -124,7 +134,7 @@ func newSvcWithClock(clock *manualClock) (*Service, *fakeRepo, *fakePub) {
 	repo := newFakeRepo()
 	pub := &fakePub{}
 	svc := New(Deps{
-		Store: newFakeStore(clock), Counter: newFakeCounter(), Repo: repo,
+		Store: newFakeStore(clock), Counter: newFakeCounter(), Idempotency: newFakeIdempotency(), Repo: repo,
 		Pub: pub, Clock: clock,
 	}, Config{
 		CodeLength: 6, TTL: 5 * time.Minute, MaxVerifyAttempts: 3, RequestedTopic: "otp.requested",
@@ -328,5 +338,33 @@ func TestSend_Idempotency_Collapses(t *testing.T) {
 	}
 	if len(pub.events) != 1 {
 		t.Fatalf("idempotent send must publish once, got %d", len(pub.events))
+	}
+	if err := svc.Verify(ctx, VerifyInput{TenantID: in.TenantID, Recipient: in.Recipient, Code: r1.Code}); err != nil {
+		t.Fatalf("verify issued code: %v", err)
+	}
+	r3, err := svc.Send(ctx, in)
+	if err != nil || r3.RequestID != r1.RequestID || len(pub.events) != 1 {
+		t.Fatalf("replay after code consumption: id = %q, error = %v, publishes = %d", r3.RequestID, err, len(pub.events))
+	}
+}
+
+func TestSend_Idempotency_RetriesFailedPublish(t *testing.T) {
+	svc, repo, pub := newSvc()
+	ctx := context.Background()
+	in := SendInput{TenantID: "t1", Recipient: "a@b.co", IdempotencyKey: "retry"}
+	publishErr := errors.New("publisher unavailable")
+	pub.err = publishErr
+	if _, err := svc.Send(ctx, in); !errors.Is(err, publishErr) {
+		t.Fatalf("first send error = %v, want %v", err, publishErr)
+	}
+	failedID := repo.lastInsert.ID
+	pub.err = nil
+	res, err := svc.Send(ctx, in)
+	if err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	evt, ok := pub.last.(contracts.RequestedEvent)
+	if res.RequestID == "" || res.RequestID == failedID || len(pub.events) != 1 || !ok || evt.RequestID != res.RequestID {
+		t.Fatalf("retry returned request id %q (failed attempt %q), with %d successful publishes", res.RequestID, failedID, len(pub.events))
 	}
 }

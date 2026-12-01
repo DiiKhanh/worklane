@@ -14,11 +14,12 @@ type Config struct {
 // Deps bundles the outbound ports the use cases depend on. Grouping them in a struct
 // keeps New's signature stable as ports are added.
 type Deps struct {
-	Store   CodeStore
-	Counter Counter
-	Repo    Repo
-	Pub     Publisher
-	Clock   Clock
+	Store       CodeStore
+	Counter     Counter
+	Idempotency SendIdempotency
+	Repo        Repo
+	Pub         Publisher
+	Clock       Clock
 }
 
 // Service is otp-api's application layer: it orchestrates the domain and the ports to

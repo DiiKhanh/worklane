@@ -72,11 +72,14 @@ sequenceDiagram
     C->>GW: POST /v1/otp/send (Bearer key)
     GW->>A: forward (edge rate-limit + CORS)
     A->>A: hash key, resolve tenant, validate
-    A->>R: check idempotency + rate limits
+    A->>R: atomically claim idempotency key (if supplied)
+    A->>R: check rate limits
     A->>A: GenerateCode + HashCode (pure)
     A->>R: store hash+salt, TTL
     A->>DB: insert otp_requests (requested, masked)
     A->>K: publish otp.requested
+    K-->>A: acknowledge publish
+    A->>R: record published request ID (if keyed)
     A-->>C: 202 { request_id }
 
     K->>D: consume otp.requested
@@ -112,6 +115,12 @@ sequenceDiagram
         A-->>C: 429 locked
     end
 ```
+
+For a send with an `Idempotency-Key`, the key is scoped to the tenant. A concurrent
+duplicate receives HTTP 409 while the claim is pending. After Kafka acknowledges
+publication and Redis records the result, a retry returns HTTP 202 with the original
+request ID for the configured OTP TTL, even if the code has been consumed. A failed
+send releases its claim so a retry can run through the usual cooldown and rate limits.
 
 ---
 
