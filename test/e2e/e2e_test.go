@@ -118,7 +118,11 @@ func TestE2E_SendReceiveVerify(t *testing.T) {
 
 	otp := waitForCode(t, recipient)
 
-	if code := postJSON(t, "/v1/otp/verify", key, fmt.Sprintf(`{"recipient":%q,"code":"000000"}`, recipient)); code != http.StatusUnauthorized {
+	wrong := "000000"
+	if otp == wrong {
+		wrong = "111111"
+	}
+	if code := postJSON(t, "/v1/otp/verify", key, fmt.Sprintf(`{"recipient":%q,"code":%q}`, recipient, wrong)); code != http.StatusUnauthorized {
 		t.Fatalf("wrong code: want 401, got %d", code)
 	}
 	if code := postJSON(t, "/v1/otp/verify", key, fmt.Sprintf(`{"recipient":%q,"code":%q}`, recipient, otp)); code != http.StatusOK {
