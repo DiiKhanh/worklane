@@ -3,6 +3,7 @@ package kafka
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/IBM/sarama"
 )
@@ -15,7 +16,23 @@ type Producer struct{ sp sarama.SyncProducer }
 // MVP simple and gives back a real error if publishing fails, which the caller can
 // surface. Idempotent/async batching is a later optimization.
 func NewProducer(brokers []string) (*Producer, error) {
+	return newProducer(brokers, sarama.NewConfig())
+}
+
+// NewRelayProducer lets a durable relay own retries and start while Kafka is offline.
+func NewRelayProducer(brokers []string, timeout time.Duration) (*Producer, error) {
 	cfg := sarama.NewConfig()
+	cfg.Metadata.Full = false
+	cfg.Metadata.Retry.Max = 0
+	cfg.Producer.Retry.Max = 0
+	cfg.Producer.Timeout = timeout
+	cfg.Net.DialTimeout = timeout
+	cfg.Net.ReadTimeout = timeout
+	cfg.Net.WriteTimeout = timeout
+	return newProducer(brokers, cfg)
+}
+
+func newProducer(brokers []string, cfg *sarama.Config) (*Producer, error) {
 	cfg.Producer.Return.Successes = true // required by SyncProducer
 	cfg.Producer.RequiredAcks = sarama.WaitForAll
 	sp, err := sarama.NewSyncProducer(brokers, cfg)

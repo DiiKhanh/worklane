@@ -20,7 +20,7 @@ spec:
           command:
             - sh
             - -c
-            - "until nc -z mysql 3306 && nc -z redpanda 9092; do echo waiting for mysql+redpanda; sleep 2; done"
+            - "until nc -z mysql 3306; do echo waiting for mysql; sleep 2; done"
       containers:
         - name: otp-api
           image: otp-api # tag pinned by the overlay
@@ -38,6 +38,12 @@ spec:
                 secretKeyRef:
                   name: worklane-secrets
                   key: OTP_MYSQL_DSN
+            - name: OTP_OUTBOX_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: worklane-otp-outbox
+                  key: OTP_OUTBOX_KEY
+                  optional: true
             - name: AUTH_JWT_PUBLIC_KEY_FILE
               value: /secrets/auth_pub.pem
           volumeMounts:

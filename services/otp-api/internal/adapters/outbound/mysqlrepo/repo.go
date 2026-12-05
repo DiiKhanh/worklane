@@ -47,8 +47,7 @@ func (deliveryLogRow) TableName() string { return "delivery_logs" }
 
 // --- app.Repo implementation ---
 
-// InsertRequest persists an audit row. The recipient is masked here so plaintext PII
-// never reaches the durable store, regardless of what the caller passed.
+// InsertRequest persists an audit row with the recipient masked.
 func (r *Repo) InsertRequest(ctx context.Context, req app.Request) error {
 	row := otpRequestRow{
 		ID:              req.ID,

@@ -9,8 +9,7 @@ concept-by-concept learning notes see [learning/go-notes.md](./learning/go-notes
 
 ## 1. Runtime topology (docker-compose stack)
 
-What runs, and how a request flows through it. The two services share nothing at runtime except the
-MySQL schema and the Kafka event contract - they talk only over Kafka.
+What runs, and how a request flows through it. The two OTP services share the MySQL schema and exchange events through Kafka.
 
 ```mermaid
 flowchart LR
@@ -20,8 +19,9 @@ flowchart LR
         Traefik["Traefik<br/>route /v1/* · rate-limit · CORS"]
     end
 
-    subgraph api["otp-api (Gin) · sync"]
+    subgraph api["otp-api (Gin) and outbox relay"]
         API["HTTP :8888<br/>auth · validate · Send/Verify"]
+        Relay["Outbox relay"]
     end
 
     subgraph disp["otp-dispatcher · async"]
@@ -35,11 +35,12 @@ flowchart LR
 
     Client -->|"HTTPS /v1/*"| Traefik --> API
     API -->|"hash+TTL, rate-limit"| Redis
-    API -->|"audit row"| MySQL
-    API -->|"publish otp.requested"| Kafka
+    API -->|"audit row, outbox, replay"| MySQL
+    Relay -->|"read and acknowledge outbox"| MySQL
+    Relay -->|"publish otp.requested"| Kafka
     Kafka -->|"consume"| DISP
     DISP -->|"send email"| Mail
-    DISP -->|"delivery_logs, state"| MySQL
+    DISP -->|"delivery logs, receipts, state"| MySQL
     DISP -->|"otp.sent / failed / dlq"| Kafka
     API -->|"202 request_id"| Client
 ```
@@ -65,6 +66,7 @@ sequenceDiagram
     participant A as otp-api
     participant R as Redis
     participant DB as MySQL
+    participant P as Outbox relay
     participant K as Kafka
     participant D as otp-dispatcher
     participant M as Email (MailHog/Resend)
@@ -72,17 +74,19 @@ sequenceDiagram
     C->>GW: POST /v1/otp/send (Bearer key)
     GW->>A: forward (edge rate-limit + CORS)
     A->>A: hash key, resolve tenant, validate
-    A->>R: atomically claim idempotency key (if supplied)
+    A->>DB: lock idempotency key and check replay (if supplied)
     A->>R: check rate limits
     A->>A: GenerateCode + HashCode (pure)
     A->>R: store hash+salt, TTL
-    A->>DB: insert otp_requests (requested, masked)
-    A->>K: publish otp.requested
-    K-->>A: acknowledge publish
-    A->>R: record published request ID (if keyed)
+    A->>DB: commit audit row, encrypted event, and optional replay
     A-->>C: 202 { request_id }
 
+    P->>DB: lock ready outbox event
+    P->>K: publish otp.requested
+    K-->>P: acknowledge publish
+    P->>DB: remove acknowledged event
     K->>D: consume otp.requested
+    D->>DB: claim receipt by request ID
     D->>M: render template + send email
 
     alt Email sent successfully
@@ -117,10 +121,9 @@ sequenceDiagram
 ```
 
 For a send with an `Idempotency-Key`, the key is scoped to the tenant. A concurrent
-duplicate receives HTTP 409 while the claim is pending. After Kafka acknowledges
-publication and Redis records the result, a retry returns HTTP 202 with the original
-request ID for the configured OTP TTL, even if the code has been consumed. A failed
-send releases its claim so a retry can run through the usual cooldown and rate limits.
+duplicate receives HTTP 409 while the MySQL lock is held. Once the outbox commit
+succeeds, a retry returns HTTP 202 with the original request ID for the configured
+OTP TTL. See [OTP send outbox](features/otp-send-outbox.md) for the delivery guarantee.
 
 ---
 
@@ -138,13 +141,13 @@ flowchart TB
         APP["app<br/>Send / Verify use cases · RateLimiter · ports.go"]
         DOM["domain (pure)<br/>GenerateCode · HashCode · State · MaskRecipient"]
         RS["outbound/redisstore<br/>(CodeStore + Counter)"]
-        MR["outbound/mysqlrepo<br/>(Repo)"]
-        KB["outbound/kafkabus<br/>(Publisher)"]
+        MR["outbound/mysqlrepo<br/>(Repo, SendQueue, Outbox)"]
+        KB["pkg/platform/kafka<br/>(Publisher)"]
 
         IN -->|calls| APP
         APP -->|uses| DOM
         APP -. "port: CodeStore/Counter" .-> RS
-        APP -. "port: Repo" .-> MR
+        APP -. "port: Repo/SendQueue/Outbox" .-> MR
         APP -. "port: Publisher" .-> KB
     end
 

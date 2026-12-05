@@ -82,6 +82,7 @@ jobs:
           mkdir -p deploy/compose/secrets
           openssl genpkey -algorithm ed25519 -out deploy/compose/secrets/auth_priv.pem
           openssl pkey -in deploy/compose/secrets/auth_priv.pem -pubout -out deploy/compose/secrets/auth_pub.pem
+          openssl rand -base64 32 > deploy/compose/secrets/otp_outbox.key
       - name: Bring up the email stack
         working-directory: deploy/compose
         run: >-

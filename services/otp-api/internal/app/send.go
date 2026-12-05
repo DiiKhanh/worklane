@@ -4,9 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"errors"
 	"fmt"
-	"time"
 
 	contracts "github.com/duykhanh/worklane/pkg/contracts/otp"
 	"github.com/duykhanh/worklane/services/otp-api/internal/domain"
@@ -22,8 +20,8 @@ type SendInput struct {
 	IdempotencyKey string
 }
 
-// SendResult carries the new request id and the plaintext code. Code is returned only
-// so the caller can hand it to the dispatcher via the Kafka event; it is never logged.
+// SendResult carries the accepted request ID and, for a new send, its code.
+// The HTTP response exposes only the request ID.
 type SendResult struct {
 	RequestID string
 	Code      string
@@ -33,13 +31,7 @@ func codeKey(tenantID, recipient string) string {
 	return fmt.Sprintf("otp:code:%s:%s", tenantID, recipient)
 }
 
-const (
-	minSendClaimTTL          = 5 * time.Minute // Give the synchronous Kafka producer time to retry.
-	idempotencyUpdateTimeout = 3 * time.Second
-)
-
-// Send issues an OTP: claim the idempotency key, rate limit, generate code, store hash+TTL,
-// insert the audit row, and publish otp.requested for the dispatcher to deliver.
+// Send accepts an OTP for delivery after its audit row and event are committed.
 func (s *Service) Send(ctx context.Context, in SendInput) (SendResult, error) {
 	channel := domain.Channel(in.Channel)
 	if channel == "" {
@@ -49,52 +41,54 @@ func (s *Service) Send(ctx context.Context, in SendInput) (SendResult, error) {
 		return SendResult{}, err
 	}
 
-	requestID := newID()
 	if in.IdempotencyKey == "" {
-		return s.issueCode(ctx, in, channel, requestID)
+		return s.issueCode(ctx, in, channel, "", s.d.Sends)
 	}
 
 	key := fmt.Sprintf("otp:idem:%s:%s", in.TenantID, in.IdempotencyKey)
-	publishedID, err := s.d.Idempotency.Claim(ctx, key, requestID, max(s.cfg.TTL, minSendClaimTTL))
-	if err != nil {
-		return SendResult{}, err
-	}
-	if publishedID != "" {
-		return SendResult{RequestID: publishedID}, nil
+	id, err := s.d.Sends.Replay(ctx, key)
+	if err != nil || id != "" {
+		return SendResult{RequestID: id}, err
 	}
 
-	res, err := s.issueCode(ctx, in, channel, requestID)
-	// Kafka may finish after the caller disconnects. Still record the outcome for retries.
-	updateCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), idempotencyUpdateTimeout)
-	defer cancel()
+	var result SendResult
+	err = s.d.Sends.WithKey(ctx, key, func(store SendStore) error {
+		id, err := store.Replay(ctx, key)
+		if err != nil {
+			return err
+		}
+		if id == "" {
+			id, err = s.d.LegacyReplay.Lookup(ctx, key)
+			if err != nil {
+				return err
+			}
+		}
+		if id != "" {
+			result = SendResult{RequestID: id}
+			return nil
+		}
+		result, err = s.issueCode(ctx, in, channel, key, store)
+		return err
+	})
 	if err != nil {
-		return SendResult{}, errors.Join(err, s.d.Idempotency.Release(updateCtx, key, requestID))
-	}
-	if err := s.d.Idempotency.Complete(updateCtx, key, requestID, s.cfg.TTL); err != nil {
 		return SendResult{}, err
 	}
-	return res, nil
+	return result, nil
 }
 
-func (s *Service) issueCode(ctx context.Context, in SendInput, channel domain.Channel, requestID string) (SendResult, error) {
+func (s *Service) issueCode(ctx context.Context, in SendInput, channel domain.Channel, key string, store SendStore) (SendResult, error) {
 	if err := s.rl.CheckAndCount(ctx, in.TenantID, in.Recipient); err != nil {
 		return SendResult{}, err
 	}
 
+	requestID := newID()
 	code, err := domain.GenerateCode(s.cfg.CodeLength)
 	if err != nil {
 		return SendResult{}, err
 	}
-	salt := requestID // reuse the request id as the per-request salt (unique per request)
-	rec := CodeRecord{Hash: domain.HashCode(code, salt), Salt: salt}
+	rec := CodeRecord{Hash: domain.HashCode(code, requestID), Salt: requestID}
+	now := s.d.Clock.Now()
 	if err := s.d.Store.Save(ctx, codeKey(in.TenantID, in.Recipient), rec, s.cfg.TTL); err != nil {
-		return SendResult{}, err
-	}
-
-	if err := s.d.Repo.InsertRequest(ctx, Request{
-		ID: requestID, TenantID: in.TenantID, Recipient: in.Recipient,
-		Channel: string(channel), State: contracts.StateRequested, CreatedAt: s.d.Clock.Now(),
-	}); err != nil {
 		return SendResult{}, err
 	}
 
@@ -102,11 +96,18 @@ func (s *Service) issueCode(ctx context.Context, in SendInput, channel domain.Ch
 	if locale == "" {
 		locale = "en"
 	}
-	evt := contracts.RequestedEvent{
-		RequestID: requestID, TenantID: in.TenantID, Recipient: in.Recipient,
-		Channel: string(channel), Locale: locale, Code: code,
+	send := QueuedSend{
+		Request: Request{
+			ID: requestID, TenantID: in.TenantID, Recipient: in.Recipient,
+			Channel: string(channel), State: contracts.StateRequested, CreatedAt: now,
+		},
+		Event: contracts.RequestedEvent{
+			RequestID: requestID, TenantID: in.TenantID, Recipient: in.Recipient,
+			Channel: string(channel), Locale: locale, Code: code,
+		},
+		Topic: s.cfg.RequestedTopic, ReplayKey: key, ReplayUntil: now.Add(s.cfg.TTL),
 	}
-	if err := s.d.Pub.Publish(ctx, s.cfg.RequestedTopic, evt); err != nil {
+	if err := store.Enqueue(ctx, send); err != nil {
 		return SendResult{}, err
 	}
 	return SendResult{RequestID: requestID, Code: code}, nil

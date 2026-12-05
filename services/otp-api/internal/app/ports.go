@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"time"
+
+	contracts "github.com/duykhanh/worklane/pkg/contracts/otp"
 )
 
 var ErrInvalidAPIKey = errors.New("invalid api key")
@@ -17,8 +19,7 @@ type Introspector interface {
 }
 
 // CodeRecord is what the CodeStore keeps in Redis for an active OTP: the salted hash,
-// the salt (which equals the request id), and the running verify-attempt count. The
-// plaintext code is never stored.
+// the salt (which equals the request id), and the running verify-attempt count.
 type CodeRecord struct {
 	Hash     string
 	Salt     string
@@ -71,20 +72,34 @@ type Counter interface {
 	Set(ctx context.Context, key string, ttl time.Duration) error
 }
 
-// SendIdempotency coordinates sends for a tenant and idempotency key.
-type SendIdempotency interface {
-	// Claim atomically reserves a key for requestID or returns its published ID.
-	// An occupied key without a published ID returns domain.ErrSendInProgress.
-	Claim(ctx context.Context, key, requestID string, ttl time.Duration) (publishedID string, err error)
-	// Complete records a replayable ID and resets its TTL, provided the caller still owns the claim.
-	Complete(ctx context.Context, key, requestID string, ttl time.Duration) error
-	// Release removes an unpublished claim if it still belongs to requestID.
-	Release(ctx context.Context, key, requestID string) error
+// LegacyReplay reads idempotency markers written by versions that published inline.
+type LegacyReplay interface {
+	Lookup(ctx context.Context, key string) (string, error)
+}
+
+// QueuedSend is the audit record, event, and optional replay entry committed together.
+type QueuedSend struct {
+	Request     Request
+	Event       contracts.RequestedEvent
+	Topic       string
+	ReplayKey   string
+	ReplayUntil time.Time
+}
+
+type SendStore interface {
+	Replay(ctx context.Context, key string) (string, error)
+	Enqueue(ctx context.Context, send QueuedSend) error
+}
+
+type SendQueue interface {
+	SendStore
+	// WithKey runs work exclusively for key and returns ErrSendInProgress when busy.
+	// The scoped store may only be used during work.
+	WithKey(ctx context.Context, key string, work func(SendStore) error) error
 }
 
 // Repo is the durable audit store (MySQL). Reads are tenant-scoped for the dashboard.
 type Repo interface {
-	InsertRequest(ctx context.Context, r Request) error
 	UpdateState(ctx context.Context, id, to string) error
 	ListRequests(ctx context.Context, tenantID string, limit int) ([]Request, error)
 	ListDeliveryLogs(ctx context.Context, tenantID string, limit int) ([]DeliveryLog, error)

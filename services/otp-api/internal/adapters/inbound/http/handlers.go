@@ -5,6 +5,7 @@ package http
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -27,7 +28,10 @@ type Handlers struct {
 	repo app.Repo
 }
 
-const defaultListLimit = 100
+const (
+	defaultListLimit = 100
+	maxSendBodyBytes = 64 << 10
+)
 
 // Health is an unauthenticated liveness/readiness probe. It reports only that the process
 // is serving - it deliberately does not touch MySQL/Redis, so a slow dependency cannot make
@@ -37,8 +41,15 @@ func (h *Handlers) Health(c *gin.Context) {
 }
 
 func (h *Handlers) Send(c *gin.Context) {
+	// Keep every accepted event below Kafka's message limit, even after JSON escaping.
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxSendBodyBytes)
 	var body sendRequest
 	if err := c.ShouldBindJSON(&body); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "OTP send body too large"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}

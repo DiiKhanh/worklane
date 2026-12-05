@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	contracts "github.com/duykhanh/worklane/pkg/contracts/otp"
 	"github.com/duykhanh/worklane/services/otp-api/internal/domain"
 )
 
@@ -95,27 +94,6 @@ func (f *fakeRepo) ListDeliveryLogs(context.Context, string, int) ([]DeliveryLog
 }
 func (f *fakeRepo) Stats(context.Context, string, time.Time) (Stats, error) { return Stats{}, nil }
 
-type fakePub struct {
-	events []string
-	last   any
-	err    error
-	before func(context.Context) error
-}
-
-func (f *fakePub) Publish(ctx context.Context, topic string, event any) error {
-	if f.before != nil {
-		if err := f.before(ctx); err != nil {
-			return err
-		}
-	}
-	if f.err != nil {
-		return f.err
-	}
-	f.events = append(f.events, topic)
-	f.last = event
-	return nil
-}
-
 type fixedClock struct{ t time.Time }
 
 func (c fixedClock) Now() time.Time { return c.t }
@@ -126,57 +104,54 @@ type manualClock struct{ t time.Time }
 func (c *manualClock) Now() time.Time          { return c.t }
 func (c *manualClock) Advance(d time.Duration) { c.t = c.t.Add(d) }
 
-func newSvc() (*Service, *fakeRepo, *fakePub) {
+func newSvc() (*Service, *fakeRepo, *fakeSendQueue) {
 	return newSvcWithClock(&manualClock{t: time.Unix(1000, 0)})
 }
 
-func newSvcWithClock(clock *manualClock) (*Service, *fakeRepo, *fakePub) {
+func newSvcWithClock(clock *manualClock) (*Service, *fakeRepo, *fakeSendQueue) {
 	repo := newFakeRepo()
-	pub := &fakePub{}
+	queue := newFakeSendQueue(repo, clock)
 	svc := New(Deps{
-		Store: newFakeStore(clock), Counter: newFakeCounter(), Idempotency: newFakeIdempotency(), Repo: repo,
-		Pub: pub, Clock: clock,
+		Store: newFakeStore(clock), Counter: newFakeCounter(), LegacyReplay: &fakeLegacyReplay{},
+		Sends: queue, Repo: repo, Clock: clock,
 	}, Config{
 		CodeLength: 6, TTL: 5 * time.Minute, MaxVerifyAttempts: 3, RequestedTopic: "otp.requested",
 		Limits: LimitConfig{PerRecipientMax: 5, PerRecipientWindow: time.Hour,
 			PerTenantMax: 100, PerTenantWindow: time.Hour, ResendCooldown: 0},
 	})
-	return svc, repo, pub
+	return svc, repo, queue
 }
 
-func TestSend_PublishesLocaleDefaultingToEn(t *testing.T) {
-	svc, _, pub := newSvc()
+func TestSend_QueuesLocaleDefaultingToEn(t *testing.T) {
+	svc, _, queue := newSvc()
 	if _, err := svc.Send(context.Background(), SendInput{TenantID: "t1", Recipient: "a@b.co"}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	evt, ok := pub.last.(contracts.RequestedEvent)
-	if !ok {
-		t.Fatalf("expected RequestedEvent, got %T", pub.last)
-	}
+	evt := queue.sends[0].Event
 	if evt.Locale != "en" {
 		t.Fatalf("empty locale must default to en, got %q", evt.Locale)
 	}
 }
 
-func TestSend_PublishesGivenLocale(t *testing.T) {
-	svc, _, pub := newSvc()
+func TestSend_QueuesGivenLocale(t *testing.T) {
+	svc, _, queue := newSvc()
 	if _, err := svc.Send(context.Background(), SendInput{TenantID: "t1", Recipient: "a@b.co", Locale: "vi"}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	if evt := pub.last.(contracts.RequestedEvent); evt.Locale != "vi" {
+	if evt := queue.sends[0].Event; evt.Locale != "vi" {
 		t.Fatalf("locale should pass through, got %q", evt.Locale)
 	}
 }
 
 func TestSend_ThenVerify_Success(t *testing.T) {
-	svc, repo, pub := newSvc()
+	svc, repo, queue := newSvc()
 	ctx := context.Background()
 	res, err := svc.Send(ctx, SendInput{TenantID: "t1", Recipient: "a@b.co"})
 	if err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	if len(pub.events) != 1 || pub.events[0] != "otp.requested" {
-		t.Fatalf("expected otp.requested published, got %v", pub.events)
+	if len(queue.sends) != 1 || queue.sends[0].Topic != "otp.requested" {
+		t.Fatalf("expected one queued otp.requested event, got %d sends", len(queue.sends))
 	}
 	if err := svc.Verify(ctx, VerifyInput{TenantID: "t1", Recipient: "a@b.co", Code: res.Code}); err != nil {
 		t.Fatalf("verify correct code: %v", err)
@@ -186,8 +161,8 @@ func TestSend_ThenVerify_Success(t *testing.T) {
 	}
 }
 
-func TestSend_SMSChannel_PublishesSMSEvent(t *testing.T) {
-	svc, repo, pub := newSvc()
+func TestSend_SMSChannel_QueuesSMSEvent(t *testing.T) {
+	svc, repo, queue := newSvc()
 	res, err := svc.Send(context.Background(), SendInput{
 		TenantID: "t1", Recipient: "+84901234567", Channel: "sms",
 	})
@@ -197,7 +172,7 @@ func TestSend_SMSChannel_PublishesSMSEvent(t *testing.T) {
 	if res.RequestID == "" {
 		t.Fatal("expected a request id")
 	}
-	evt := pub.last.(contracts.RequestedEvent)
+	evt := queue.sends[0].Event
 	if evt.Channel != "sms" || evt.Recipient != "+84901234567" {
 		t.Fatalf("published event = %+v, want sms channel", evt)
 	}
@@ -217,13 +192,13 @@ func TestSend_PhoneUnderEmailChannel_Rejected(t *testing.T) {
 }
 
 func TestSend_OmittedChannel_DefaultsToEmail(t *testing.T) {
-	svc, _, pub := newSvc()
+	svc, _, queue := newSvc()
 	if _, err := svc.Send(context.Background(), SendInput{
 		TenantID: "t1", Recipient: "user@example.com", // no Channel
 	}); err != nil {
 		t.Fatalf("send: %v", err)
 	}
-	evt := pub.last.(contracts.RequestedEvent)
+	evt := queue.sends[0].Event
 	if evt.Channel != "email" {
 		t.Fatalf("default channel should be email, got %q", evt.Channel)
 	}
@@ -305,7 +280,7 @@ func TestSend_RateLimited(t *testing.T) {
 	repo := newFakeRepo()
 	clock := fixedClock{t: time.Unix(1000, 0)}
 	svc := New(Deps{
-		Store: newFakeStore(clock), Counter: newFakeCounter(), Repo: repo, Pub: &fakePub{},
+		Store: newFakeStore(clock), Counter: newFakeCounter(), Repo: repo, Sends: newFakeSendQueue(repo, clock),
 		Clock: clock,
 	}, Config{
 		CodeLength: 6, TTL: time.Minute, MaxVerifyAttempts: 3, RequestedTopic: "otp.requested",
@@ -322,7 +297,7 @@ func TestSend_RateLimited(t *testing.T) {
 }
 
 func TestSend_Idempotency_Collapses(t *testing.T) {
-	svc, _, pub := newSvc()
+	svc, _, queue := newSvc()
 	ctx := context.Background()
 	in := SendInput{TenantID: "t1", Recipient: "a@b.co", IdempotencyKey: "abc"}
 	r1, err := svc.Send(ctx, in)
@@ -336,35 +311,14 @@ func TestSend_Idempotency_Collapses(t *testing.T) {
 	if r1.RequestID != r2.RequestID {
 		t.Fatalf("idempotent send must return same request id (%q vs %q)", r1.RequestID, r2.RequestID)
 	}
-	if len(pub.events) != 1 {
-		t.Fatalf("idempotent send must publish once, got %d", len(pub.events))
+	if len(queue.sends) != 1 {
+		t.Fatalf("idempotent send must enqueue once, got %d", len(queue.sends))
 	}
 	if err := svc.Verify(ctx, VerifyInput{TenantID: in.TenantID, Recipient: in.Recipient, Code: r1.Code}); err != nil {
 		t.Fatalf("verify issued code: %v", err)
 	}
 	r3, err := svc.Send(ctx, in)
-	if err != nil || r3.RequestID != r1.RequestID || len(pub.events) != 1 {
-		t.Fatalf("replay after code consumption: id = %q, error = %v, publishes = %d", r3.RequestID, err, len(pub.events))
-	}
-}
-
-func TestSend_Idempotency_RetriesFailedPublish(t *testing.T) {
-	svc, repo, pub := newSvc()
-	ctx := context.Background()
-	in := SendInput{TenantID: "t1", Recipient: "a@b.co", IdempotencyKey: "retry"}
-	publishErr := errors.New("publisher unavailable")
-	pub.err = publishErr
-	if _, err := svc.Send(ctx, in); !errors.Is(err, publishErr) {
-		t.Fatalf("first send error = %v, want %v", err, publishErr)
-	}
-	failedID := repo.lastInsert.ID
-	pub.err = nil
-	res, err := svc.Send(ctx, in)
-	if err != nil {
-		t.Fatalf("retry: %v", err)
-	}
-	evt, ok := pub.last.(contracts.RequestedEvent)
-	if res.RequestID == "" || res.RequestID == failedID || len(pub.events) != 1 || !ok || evt.RequestID != res.RequestID {
-		t.Fatalf("retry returned request id %q (failed attempt %q), with %d successful publishes", res.RequestID, failedID, len(pub.events))
+	if err != nil || r3.RequestID != r1.RequestID || len(queue.sends) != 1 {
+		t.Fatalf("replay after code consumption: id = %q, error = %v, queued = %d", r3.RequestID, err, len(queue.sends))
 	}
 }

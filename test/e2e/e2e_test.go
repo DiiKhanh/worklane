@@ -112,8 +112,36 @@ func TestE2E_SendReceiveVerify(t *testing.T) {
 	key := seedKey(t)
 	recipient := fmt.Sprintf("e2e-%d@example.com", time.Now().UnixNano())
 
-	if code := postJSON(t, "/v1/otp/send", key, fmt.Sprintf(`{"recipient":%q}`, recipient)); code != http.StatusAccepted {
-		t.Fatalf("send: want 202, got %d", code)
+	idempotencyKey := newID()
+	send := func() string {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, apiBase+"/v1/otp/send",
+			bytes.NewBufferString(fmt.Sprintf(`{"recipient":%q}`, recipient)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted {
+			t.Fatalf("send: want 202, got %d", resp.StatusCode)
+		}
+		var result struct {
+			RequestID string `json:"request_id"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&result); err != nil || result.RequestID == "" {
+			t.Fatalf("send request ID = %q, error = %v", result.RequestID, err)
+		}
+		return result.RequestID
+	}
+	requestID := send()
+	if replay := send(); replay != requestID {
+		t.Fatalf("replay request ID = %q, want %q", replay, requestID)
 	}
 
 	otp := waitForCode(t, recipient)

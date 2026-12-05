@@ -4,9 +4,12 @@ package mysqlrepo_test
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	tcmysql "github.com/testcontainers/testcontainers-go/modules/mysql"
 	"gorm.io/gorm"
@@ -56,41 +59,57 @@ func newRepo(t *testing.T) (*mysqlrepo.Repo, *gorm.DB) {
 	return mysqlrepo.New(db), db
 }
 
-func TestRepo_UpdateStateAndInsertDeliveryLog(t *testing.T) {
+func TestRepo_DispatchReceiptSurvivesConcurrentDuplicatesAndNotifyFailure(t *testing.T) {
 	repo, db := newRepo(t)
-	ctx := context.Background()
-
-	// Seed a request row for UpdateState to act on.
-	if err := db.Exec("INSERT INTO tenants (id, name) VALUES ('t1','Demo')").Error; err != nil {
-		t.Fatalf("seed tenant: %v", err)
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	if err := db.Exec(
-		"INSERT INTO otp_requests (id, tenant_id, recipient_masked, channel, state) VALUES ('r1','t1','d***@x.co','email','requested')",
+		"INSERT INTO otp_requests (id, tenant_id, recipient_masked, channel, state) VALUES ('r1','t1','d***@x.co','email','verified')",
 	).Error; err != nil {
 		t.Fatalf("seed request: %v", err)
 	}
 
-	if err := repo.UpdateState(ctx, "r1", "sent"); err != nil {
-		t.Fatalf("update state: %v", err)
+	var sends atomic.Int32
+	deliver := func() app.DeliveryLog {
+		sends.Add(1)
+		return app.DeliveryLog{RequestID: "r1", TenantID: "t1", Provider: "smtp", Status: "sent"}
 	}
-	var state string
-	if err := db.Raw("SELECT state FROM otp_requests WHERE id='r1'").Scan(&state).Error; err != nil {
-		t.Fatalf("read state: %v", err)
+	completed := make(chan error, 2)
+	for range 2 {
+		go func() {
+			got, err := repo.RecordDelivery(ctx, "r1", deliver)
+			if err == nil && (got.RequestID != "r1" || got.Status != "sent" || got.Provider != "smtp") {
+				err = errors.New("incorrect stored delivery outcome")
+			}
+			completed <- err
+		}()
 	}
-	if state != "sent" {
-		t.Fatalf("want state sent, got %q", state)
+	for range 2 {
+		if err := <-completed; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := sends.Load(); got != 1 {
+		t.Fatalf("provider invoked %d times", got)
+	}
+	unavailable := errors.New("broker unavailable")
+	if err := repo.NotifyDelivery(ctx, "r1", func() error { return unavailable }); !errors.Is(err, unavailable) {
+		t.Fatalf("notification failure: %v", err)
+	}
+	restarted := mysqlrepo.New(db)
+	if err := restarted.NotifyDelivery(ctx, "r1", func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if err := restarted.NotifyDelivery(ctx, "r1", func() error { return errors.New("duplicate notification") }); err != nil {
+		t.Fatal(err)
 	}
 
-	if err := repo.InsertDeliveryLog(ctx, app.DeliveryLog{
-		RequestID: "r1", TenantID: "t1", Provider: "resend", Status: "sent", LatencyMillis: 42,
-	}); err != nil {
-		t.Fatalf("insert delivery log: %v", err)
+	var state string
+	if err := db.Raw("SELECT state FROM otp_requests WHERE id='r1'").Row().Scan(&state); err != nil || state != "verified" {
+		t.Fatalf("state after delivery: %q, error = %v", state, err)
 	}
 	var count int64
-	if err := db.Raw("SELECT COUNT(*) FROM delivery_logs WHERE request_id='r1' AND status='sent'").Scan(&count).Error; err != nil {
-		t.Fatalf("count logs: %v", err)
-	}
-	if count != 1 {
-		t.Fatalf("want 1 delivery log, got %d", count)
+	if err := db.Raw("SELECT COUNT(*) FROM delivery_logs WHERE request_id='r1' AND status='sent'").Row().Scan(&count); err != nil || count != 1 {
+		t.Fatalf("delivery logs = %d, error = %v", count, err)
 	}
 }
