@@ -8,6 +8,11 @@ pushed to GHCR (see `.github/workflows/images.yml`), and the host/tunnel up
 
     kubectl apply -f deploy/k8s/base/namespace.yaml
 
+The OTP API outbox requires the separate `worklane-otp-outbox` Secret with key
+`OTP_OUTBOX_KEY`. Set its value to 32 random bytes encoded as base64 before
+rolling out an image that contains migration 0005. All OTP API replicas must
+use the same key. See the [outbox rollout notes](../../docs/features/otp-send-outbox.md#rollout-and-rollback).
+
 ## 2. Secrets (created out-of-band - never committed)
 
 Replace the placeholder values. `<pw>` is the MySQL root password; the DSNs embed it.

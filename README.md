@@ -40,6 +40,9 @@ From the repository root, generate the local auth keys and start the Compose sta
 mkdir -p deploy/compose/secrets
 openssl genpkey -algorithm Ed25519 -out deploy/compose/secrets/auth_priv.pem
 openssl pkey -in deploy/compose/secrets/auth_priv.pem -pubout -out deploy/compose/secrets/auth_pub.pem
+if [ ! -e deploy/compose/secrets/otp_outbox.key ]; then
+  (umask 077; openssl rand -base64 32 > deploy/compose/secrets/otp_outbox.key)
+fi
 docker compose -f deploy/compose/docker-compose.yml up -d --build
 ```
 

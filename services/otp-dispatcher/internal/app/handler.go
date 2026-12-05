@@ -34,69 +34,65 @@ type Handler struct {
 
 func NewHandler(d Deps, cfg Config) *Handler { return &Handler{d: d, cfg: cfg} }
 
-// Handle processes one otp.requested event. A provider failure is treated as terminal:
-// we record it, mark the request failed, and route the event to the DLQ (no drainer in
-// the MVP) - then return nil so the message is not redelivered. Infrastructure errors
-// (repo/publish) are returned so Kafka redelivers the message (at-least-once).
+// Handle records the provider outcome before publishing follow-up events. A retry
+// after a follow-up publish failure resumes at notification with the saved outcome.
 func (h *Handler) Handle(ctx context.Context, evt contracts.RequestedEvent) error {
+	outcome, err := h.d.Repo.RecordDelivery(ctx, evt.RequestID, func() DeliveryLog {
+		return h.deliver(ctx, evt)
+	})
+	if err != nil {
+		return err
+	}
+	return h.d.Repo.NotifyDelivery(ctx, evt.RequestID, func() error {
+		return h.notify(ctx, evt, outcome)
+	})
+}
+
+func (h *Handler) deliver(ctx context.Context, evt contracts.RequestedEvent) DeliveryLog {
+	result := DeliveryLog{RequestID: evt.RequestID, TenantID: evt.TenantID}
 	sender, ok := h.d.Senders[evt.Channel]
 	if !ok {
-		// Unknown channel: record a failed delivery and route to the DLQ (no redelivery).
-		return h.recordFailure(ctx, evt, "unknown", 0, "unsupported channel: "+evt.Channel)
+		result.Provider = "unknown"
+		result.Status = contracts.StateFailed
+		result.Error = "unsupported channel: " + evt.Channel
+		return result
 	}
 
-	// Resolve the active template for (channel, locale). Any missing row / DB / cache
-	// problem falls back to the env template, so OTP delivery never breaks on templates.
+	// A missing template or cache/DB failure falls back to the configured template.
 	locale := evt.Locale
 	if locale == "" {
 		locale = "en"
 	}
-	tpl, found, terr := h.d.Templates.Active(ctx, evt.Channel, locale)
-	if terr != nil || !found {
+	tpl, found, err := h.d.Templates.Active(ctx, evt.Channel, locale)
+	if err != nil || !found {
 		tpl = h.cfg.Fallback[evt.Channel]
 	}
 	subject, body := templating.Render(tpl.Subject, tpl.Body,
 		templating.Vars{Code: evt.Code, Expiry: h.cfg.ExpiryText})
 
 	start := h.d.Clock.Now()
-	msgID, sendErr := sender.Send(ctx, evt.Recipient, subject, body)
-	latency := h.d.Clock.Now().Sub(start).Milliseconds()
-
+	_, sendErr := sender.Send(ctx, evt.Recipient, subject, body)
+	result.Provider = sender.Name()
+	result.LatencyMillis = h.d.Clock.Now().Sub(start).Milliseconds()
+	result.Status = contracts.StateSent
 	if sendErr != nil {
-		return h.recordFailure(ctx, evt, sender.Name(), latency, sendErr.Error())
+		result.Status = contracts.StateFailed
+		result.Error = sendErr.Error()
 	}
-
-	if err := h.d.Repo.InsertDeliveryLog(ctx, DeliveryLog{
-		RequestID: evt.RequestID, TenantID: evt.TenantID, Provider: sender.Name(),
-		Status: contracts.StateSent, LatencyMillis: latency, Error: "",
-	}); err != nil {
-		return err
-	}
-	if err := h.d.Repo.UpdateState(ctx, evt.RequestID, contracts.StateSent); err != nil {
-		return err
-	}
-	_ = msgID // provider message id is available for richer logging later
-	return h.d.Pub.Publish(ctx, h.cfg.SentTopic, contracts.SentEvent{
-		RequestID: evt.RequestID, TenantID: evt.TenantID, Recipient: evt.Recipient,
-		Channel: evt.Channel, Provider: sender.Name(),
-	})
+	return result
 }
 
-// recordFailure logs a failed delivery, marks the request failed, and fans the event out
-// to failed + DLQ. It returns nil so Kafka does not redeliver a terminal failure.
-func (h *Handler) recordFailure(ctx context.Context, evt contracts.RequestedEvent, provider string, latency int64, msg string) error {
-	if err := h.d.Repo.InsertDeliveryLog(ctx, DeliveryLog{
-		RequestID: evt.RequestID, TenantID: evt.TenantID, Provider: provider,
-		Status: contracts.StateFailed, LatencyMillis: latency, Error: msg,
-	}); err != nil {
-		return err
+func (h *Handler) notify(ctx context.Context, evt contracts.RequestedEvent, outcome DeliveryLog) error {
+	if outcome.Status == contracts.StateSent {
+		return h.d.Pub.Publish(ctx, h.cfg.SentTopic, contracts.SentEvent{
+			RequestID: evt.RequestID, TenantID: evt.TenantID, Recipient: evt.Recipient,
+			Channel: evt.Channel, Provider: outcome.Provider,
+		})
 	}
-	if err := h.d.Repo.UpdateState(ctx, evt.RequestID, contracts.StateFailed); err != nil {
-		return err
-	}
+
 	failed := contracts.FailedEvent{
 		RequestID: evt.RequestID, TenantID: evt.TenantID, Recipient: evt.Recipient,
-		Channel: evt.Channel, Provider: provider, Error: msg,
+		Channel: evt.Channel, Provider: outcome.Provider, Error: outcome.Error,
 	}
 	if err := h.d.Pub.Publish(ctx, h.cfg.FailedTopic, failed); err != nil {
 		return err

@@ -34,7 +34,6 @@ type fakeRepo struct {
 	lastStatsTenant string
 }
 
-func (f *fakeRepo) InsertRequest(context.Context, app.Request) error  { return nil }
 func (f *fakeRepo) UpdateState(context.Context, string, string) error { return nil }
 func (f *fakeRepo) ListRequests(context.Context, string, int) ([]app.Request, error) {
 	return []app.Request{{ID: "r1", TenantID: "t1", State: "verified"}}, nil
@@ -88,6 +87,16 @@ func TestSend_ValidKey_Returns202(t *testing.T) {
 	_ = json.Unmarshal(rr.Body.Bytes(), &out)
 	if out["request_id"] != "r1" {
 		t.Fatalf("want request_id r1, got %v", out)
+	}
+}
+
+func TestSend_RejectsOversizedBody(t *testing.T) {
+	svc := &fakeSvc{sendRes: app.SendResult{RequestID: "r1"}}
+	h := newServer(svc, validRepo())
+	body := `{"recipient":"a@b.co","locale":"` + strings.Repeat("a", 64<<10) + `"}`
+	rr := do(t, h, "POST", "/v1/otp/send", testKey, body)
+	if rr.Code != http.StatusRequestEntityTooLarge || svc.lastInput.Recipient != "" {
+		t.Fatalf("oversized request: HTTP %d, send invoked = %v", rr.Code, svc.lastInput.Recipient != "")
 	}
 }
 

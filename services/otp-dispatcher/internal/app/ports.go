@@ -49,10 +49,10 @@ type DeliveryLog struct {
 	Error         string
 }
 
-// Repo persists delivery outcomes and advances the request state.
+// Repo serializes work for a request ID and remembers each completed step.
 type Repo interface {
-	InsertDeliveryLog(ctx context.Context, l DeliveryLog) error
-	UpdateState(ctx context.Context, id, to string) error
+	RecordDelivery(ctx context.Context, id string, deliver func() DeliveryLog) (DeliveryLog, error)
+	NotifyDelivery(ctx context.Context, id string, notify func() error) error
 }
 
 // Publisher emits follow-up events (sent / failed / dlq).

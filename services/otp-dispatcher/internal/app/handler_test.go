@@ -37,26 +37,48 @@ func (f *fakeTemplateSource) Active(context.Context, string, string) (Template, 
 }
 
 type fakeRepo struct {
-	logs   []DeliveryLog
-	states map[string]string
+	logs     []DeliveryLog
+	states   map[string]string
+	notified map[string]bool
 }
 
-func newFakeRepo() *fakeRepo { return &fakeRepo{states: map[string]string{}} }
-func (f *fakeRepo) InsertDeliveryLog(_ context.Context, l DeliveryLog) error {
-	f.logs = append(f.logs, l)
-	return nil
+func newFakeRepo() *fakeRepo {
+	return &fakeRepo{states: map[string]string{}, notified: map[string]bool{}}
 }
-func (f *fakeRepo) UpdateState(_ context.Context, id, to string) error {
-	f.states[id] = to
+
+func (f *fakeRepo) RecordDelivery(_ context.Context, id string, deliver func() DeliveryLog) (DeliveryLog, error) {
+	for _, log := range f.logs {
+		if log.RequestID == id {
+			return log, nil
+		}
+	}
+	outcome := deliver()
+	f.logs = append(f.logs, outcome)
+	f.states[id] = outcome.Status
+	return outcome, nil
+}
+
+func (f *fakeRepo) NotifyDelivery(_ context.Context, id string, notify func() error) error {
+	if f.notified[id] {
+		return nil
+	}
+	if err := notify(); err != nil {
+		return err
+	}
+	f.notified[id] = true
 	return nil
 }
 
 type fakePub struct {
 	topics []string
 	events []any
+	err    error
 }
 
 func (f *fakePub) Publish(_ context.Context, topic string, event any) error {
+	if f.err != nil {
+		return f.err
+	}
 	f.topics = append(f.topics, topic)
 	f.events = append(f.events, event)
 	return nil
@@ -219,5 +241,34 @@ func TestHandle_MailFailure_LogsFailedAndDLQ(t *testing.T) {
 	// A provider failure fans out to both otp.failed and otp.dlq.
 	if len(pub.topics) != 2 || pub.topics[0] != "otp.failed" || pub.topics[1] != "otp.dlq" {
 		t.Fatalf("expected publishes to otp.failed then otp.dlq, got %v", pub.topics)
+	}
+}
+
+func TestHandle_DuplicateDoesNotSendAgain(t *testing.T) {
+	sender := &fakeSender{name: "smtp"}
+	h, repo, pub := newHandler(map[string]Sender{"email": sender})
+	for range 2 {
+		if err := h.Handle(context.Background(), evt()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sender.sent != 1 || len(repo.logs) != 1 || len(pub.topics) != 1 {
+		t.Fatalf("duplicate produced %d provider calls, %d logs, %d notifications", sender.sent, len(repo.logs), len(pub.topics))
+	}
+}
+
+func TestHandle_RetriesNotificationWithoutResending(t *testing.T) {
+	sender := &fakeSender{name: "smtp"}
+	h, repo, pub := newHandler(map[string]Sender{"email": sender})
+	pub.err = errors.New("broker unavailable")
+	if err := h.Handle(context.Background(), evt()); !errors.Is(err, pub.err) {
+		t.Fatalf("initial dispatch: %v", err)
+	}
+	pub.err = nil
+	if err := h.Handle(context.Background(), evt()); err != nil {
+		t.Fatalf("retry dispatch: %v", err)
+	}
+	if sender.sent != 1 || len(repo.logs) != 1 || len(pub.topics) != 1 {
+		t.Fatalf("retry produced %d provider calls, %d logs, %d notifications", sender.sent, len(repo.logs), len(pub.topics))
 	}
 }

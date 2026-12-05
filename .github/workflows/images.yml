@@ -29,6 +29,7 @@ jobs:
           # auth-svc signs with Ed25519 (see pkg/security/jwt.go) - RSA is rejected.
           openssl genpkey -algorithm ed25519 -out deploy/compose/secrets/auth_priv.pem
           openssl pkey -in deploy/compose/secrets/auth_priv.pem -pubout -out deploy/compose/secrets/auth_pub.pem
+          openssl rand -base64 32 > deploy/compose/secrets/otp_outbox.key
       - name: Bring up the stack
         working-directory: deploy/compose
         env:
